@@ -168,7 +168,7 @@ static pthread_mutex_t g_graph_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_shadow_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void log_message(const char *message) {
-    FILE *f = fopen("/tmp/FCPBNNSCompat.log", "a");
+    FILE *f = fopen("/tmp/BNNSCompat.log", "a");
     if (!f) return;
     time_t now = time(NULL);
     fprintf(f, "%lld %s\n", (long long)now, message);

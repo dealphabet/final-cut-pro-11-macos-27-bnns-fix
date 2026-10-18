@@ -1,89 +1,133 @@
-# Final Cut Pro 11.1 on macOS 27 — BNNS Compatibility Patch (FCP port)
+# Apple creator apps on macOS 27 — BNNS compatibility patch
 
-Unofficial compatibility patch for Final Cut Pro 11.1 dying at launch on macOS 27 with:
+Fixes Apple creator apps that **abort at launch** on macOS 27 with:
 
 ```text
 Termination Reason: Namespace DYLD, Code 4, Symbol missing
 Symbol not found: _BNNSGraphGetSize
-Referenced from: .../EDEL.framework/.../MAMachineLearning.framework/.../MAMachineLearning
-Expected in: .../Accelerate.framework
+Referenced from: .../MAMachineLearning.framework/Versions/A/MAMachineLearning
+Expected in:     .../Accelerate.framework/Versions/A/Accelerate
+(terminated at launch; ignore backtrace)
 ```
 
-Same macOS 27 BNNS Graph ABI transition that breaks Logic Pro 11.x. This port applies the same
-copy-only adapter strategy to FCP's nested `MAMachineLearning 11.1 (922)` (compatible with both
-standard and trial installations of Final Cut Pro 11.1).
+macOS 27 removed the legacy BNNS Graph CPU API that Logic Pro 11.x and Final
+Cut Pro 11.x were compiled against, so `dyld` refuses to load them at all.
 
-Upstream Logic fix this is ported from (attribution — see `ATTRIBUTION.md`):
-`https://github.com/NewtonPuff/logic-pro-11-macos-27-bnns-fix`
+## Supported builds
 
-## Tested configuration
+| App | Versions | Notes |
+|---|---|---|
+| Logic Pro | 11.1.2, 11.2.x | verified: 11.1.2 (6162) and 11.2.2 (6387) |
+| Final Cut Pro | 11.0.x, 11.1, 11.2 | verified: 11.1 (440108) |
 
-- Final Cut Pro 11.1 (440108), inner `MAMachineLearning 11.1 (922)`
-  - SHA-256: `c0e0729bf54f2313eb168126a3631d2c804176cc5c41493c17182bbd7d7457c7`
-- macOS 27.0 (26A428), Apple Silicon ARM64, SIP enabled
-- Launch-tested: patched copy stays alive past dyld (stock dies in <1s). ML runtime testing is
-  ongoing — please report Enhance Audio / masking results with the adapter log (below).
+Other point releases are handled automatically — see *How it works*.
+Trial, standalone, and Creator Studio installs are all fine; the patcher finds
+the app itself.
 
-## What it does
+## Quick start
 
-- Verifies the exact FCP 11.1 build by version + SHA-256 before touching anything.
-- Auto-detects `/Applications/Final Cut Pro.app` or `/Applications/Final Cut Pro Trial.app`.
-- Copies the app bundle — the original is never modified.
-- Neutralizes the obsolete direct `BNNSGraphGetSize` call + serializer branch (both slices).
-- Sets `N_WEAK_REF` on the legacy import (belt-and-braces).
-- Redirects both internal BNNS `dlopen` strings to a bundled compatibility adapter.
-- Renames both import-pool strings `_BNNSGraphGetSize` → `_vDSP_vadd` (verified present in
-  macOS 27 Accelerate), so the strong dyld bind succeeds. The rebound GOT slot is never
-  called (direct call is NOP'd); the real `dlsym("BNNSGraphGetSize")` path resolves via adapter.
-- Builds the adapter locally (`FCPBNNSCompat.c`, universal arm64+x86_64) with Apple clang.
-- Ad-hoc signs only the copy (adapter → inner framework → EDEL.framework) and verifies bytes.
+1. Back up your libraries/projects. The original app is never touched, but your
+   work still needs its own backup.
+2. Make sure you have free disk space roughly equal to the app (Final Cut Pro is
+   ~5.9 GB; the patcher works on a full copy).
+3. Double-click **`BNNS-Patcher.command`**.
+4. Launch the patched copy from the Desktop via right-click → Open.
+5. Open a **duplicate** of your library/project, exercise an ML feature, then
+   read `/tmp/BNNSCompat.log`.
 
-## What it does not do
+To see whether a build is affected without changing anything:
 
-No `/System` change, no Accelerate replacement, no SIP disable, no SSV change, no license/account
-change, no overwrite of the original app.
+```bash
+./BNNS-Patcher.command --check
+```
 
-## Install (new users)
+To patch an app somewhere else:
 
-1. Keep stock Final Cut Pro 11.1 in `/Applications`.
-2. Back up your libraries (e.g. `~/Movies/*.fcpbundle` + `Final Cut Backups.localized`) to external.
-   Always test on a DUPLICATE library first.
-3. Free disk: ensure you have enough free space for the duplicated app (`df -h /System/Volumes/Data`).
-4. Double-click `FCP-BNNS-Patcher.command`
-   (or `chmod +x FCP-BNNS-Patcher.command && ./FCP-BNNS-Patcher.command`).
-5. Output by default: `~/Desktop/Final Cut Pro 11 BNNS Patched.app`.
-6. Launch the patched copy via right-click → Open (first time, to clear Gatekeeper).
-7. Open a duplicate library first. Try ML features, then check `/tmp/FCPBNNSCompat.log`
-   for `succeeded` vs `ERROR rc=-1` + shadow-buffer counts.
+```bash
+APP_OVERRIDE="/path/to/Some App.app" ./BNNS-Patcher.command
+PATCH_DEST="/path/to/output.app"     APP_OVERRIDE="..." ./BNNS-Patcher.command
+```
 
-Do NOT overwrite your original app. Do NOT move the patched copy over it.
+## How it works
+
+macOS 27 dropped `BNNSGraphGetSize` and friends from Accelerate. These apps load
+the old symbols through their private `MAMachineLearning` framework.
+
+Rather than hardcoding byte offsets — which breaks on every point release —
+`bnns_patch_engine.py` **discovers** every patch site by parsing Mach-O:
+
+1. fat/thin container → slice base and size per architecture
+2. `LC_SEGMENT_64` → `__TEXT`, `__text`, `__stubs`
+3. `LC_SYMTAB` + `LC_DYSYMTAB` → undefined BNNS import → its `__stubs` address
+4. `__text` scan → every direct call (`bl` / `call rel32`) to that stub
+5. compiler-anchored scan → the obsolete graph-serializer branch after the call
+6. `LC_SYMTAB` strtab range → the import-pool copy of the name, as opposed to the
+   debug-string and symtab copies
+7. `__cstring` scan → the internal Accelerate `dlopen` path
+
+Then it applies five changes per architecture:
+
+- neutralize the direct `BNNSGraphGetSize` call (`mov x0, #0` / `xor eax,eax`)
+- skip the obsolete serializer branch
+- rename the import-pool entry to a symbol that still exists, so the strong dyld
+  bind resolves (the original call is already gone, so the rebound slot is never
+  used)
+- redirect the internal `dlopen` to a locally built `BNNSCompat.dylib`, which
+  translates the legacy calls onto the current BNNS Graph / GraphContext API
+- re-sign only the patched copy, ad-hoc, innermost bundle outward
+
+The anchors used for step 5 (`cbz wN, #20` on arm64, `Jcc rel8=0x0b` on x86_64)
+were confirmed byte-identical across two independent builds — Logic 11.2.2 and
+Final Cut Pro 11.1 — and the engine independently rediscovered exactly the same
+file offsets that the upstream Logic patcher hardcodes, which is a useful
+cross-check.
+
+## Safety
+
+- **The original app is never modified.** Everything happens on a copy.
+- Refuses to write unless every discovered site is unambiguous; an ambiguous or
+  unexpected build is reported, not patched.
+- Every site is re-read before patching and re-verified after, before signing.
+- Only the patched copy is re-signed, ad-hoc, inside-out.
+- Nothing in `/System` is touched. No Accelerate replacement, no SIP change, no
+  Signed System Volume change, no licence or trial-state change.
+- If any step fails, the incomplete copy is deleted automatically.
 
 ## Requirements
 
-macOS command-line tools: `xcrun`, `clang`, `lipo`, `python3`. The adapter is compiled locally —
-no prebuilt binary blob.
-
-## Safety checks
-
-- Version must read `11.1`, binary hash must equal the tested build above, or the script stops.
-- All 10 patch sites (call, branch ×2 slices, n_desc ×2, dlopen ×2, import rename ×2) are checked
-  byte-exact before AND after. Symtab copies of the old name are verified intact (proves the
-  rename hit the import pool, not debug strings).
-- `otool` confirms no direct `_BNNSGraphGetSize` stub call remains per arch.
+macOS command-line tools (`xcrun`, `clang`, `lipo`) and `python3`. The adapter is
+compiled locally from `BNNSCompat.c` — no prebuilt binary is shipped.
 
 ## Diagnostics
 
 Adapter log:
 
 ```text
-/tmp/FCPBNNSCompat.log
+/tmp/BNNSCompat.log
 ```
 
-If an ML feature fails, include: macOS version/build, FCP version/build, Mac arch, feature used,
-newest `~/Library/Logs/DiagnosticReports/Final Cut Pro*.ips`, and the adapter log.
+Look for `first Tensor BNNSGraphContextExecute_v2 call succeeded`. Failures show
+up as `ERROR: first BNNSGraphContextExecute_v2 failure rc=-1`, sometimes with
+`compatibility shadow buffers active: count=N undersized=N`.
 
-## Status / disclaimer
+If an ML feature misbehaves, please report:
 
-Experimental port, launch-verified, ML runtime validation ongoing. Same caveats as upstream:
-unofficial, not affiliated with Apple, keep originals + backups. For deadlines prefer the
-official current Final Cut via App Store / Creator Studio.
+- macOS version/build, app version/build, Mac architecture
+- which feature, and what you expected vs heard/saw
+- newest `~/Library/Logs/DiagnosticReports/<App>*.ips`
+- `/tmp/BNNSCompat.log`
+- optionally `bnns_patch_engine.py --check` output for your build
+
+## Status
+
+Unofficial and not affiliated with or supported by Apple. Launch-verified on
+macOS 27; ML feature behaviour is not guaranteed identical to a supported build
+— the adapter is a compatibility shim, not Apple's own code path. Back up your
+work. For production deadlines, prefer the current App Store / Apple Creator
+Studio builds, which support macOS 27 natively.
+
+## Credits
+
+Ported from the Logic Pro 11.2.2 fix by
+[`NewtonPuff`](https://github.com/NewtonPuff/logic-pro-11-macos-27-bnns-fix) —
+see `ATTRIBUTION.md`.
